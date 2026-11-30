@@ -77,6 +77,7 @@ class GeminiClientTests(unittest.TestCase):
         request = urlopen.call_args.args[0]
         self.assertEqual(request.get_header("X-goog-api-key"), "test-secret")
         self.assertNotIn("test-secret", request.full_url)
+        self.assertEqual(REQUEST_TIMEOUT_SECONDS, 300)
         self.assertEqual(urlopen.call_args.kwargs["timeout"], REQUEST_TIMEOUT_SECONDS)
         self.assertEqual(result, {"ok": True})
 
@@ -528,6 +529,26 @@ class MarketDataTests(unittest.TestCase):
         self.assertEqual(quotes["2330"].price, Decimal("1500.00"))
         self.assertEqual(quotes["2330"].change_pct, Decimal("10") / Decimal("1490") * 100)
         self.assertEqual(quotes["2330"].volume, Decimal("2000000"))
+
+    def test_parses_tpex_ex_dividend_change_marker_as_neutral(self) -> None:
+        snapshot_date, quotes = _parse_venue(
+            [
+                {
+                    "Date": "1151112",
+                    "SecuritiesCompanyCode": "3680",
+                    "Close": "125.00",
+                    "Change": "除息 ",
+                    "TradingShares": "100000",
+                    "TransactionAmount": "12500000",
+                }
+            ],
+            venue="TPEx",
+            requested_symbols={"3680"},
+        )
+
+        self.assertEqual(snapshot_date.isoformat(), "2026-11-12")
+        self.assertEqual(quotes["3680"].price, Decimal("125.00"))
+        self.assertEqual(quotes["3680"].change_pct, Decimal("0"))
 
     def test_parses_twse_date_specific_daily_quote_table(self) -> None:
         quotes = _parse_twse_daily(

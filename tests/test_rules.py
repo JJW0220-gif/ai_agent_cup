@@ -134,12 +134,13 @@ class StrategyTests(unittest.TestCase):
         )
         self.assertLessEqual(turnover, Decimal("20000000"))
         self.assertLess(turnover, Decimal("24000000"))
-        self.assertIn("Gross daily turnover was capped at 20% of NAV", decision.rationale)
+        self.assertIn("proportionally scaled", decision.rationale)
+        self.assertIn("20% gross turnover cap", decision.rationale)
 
-    def test_defers_rebalance_instead_of_exceeding_turnover_cap(self) -> None:
+    def test_proportionally_scales_rebalance_to_compliant_turnover(self) -> None:
         new_symbols = {f"N{index:02}" for index in range(10)}
-        retained_symbols = {f"H{index:02}" for index in range(10, 22)}
-        displaced_symbols = {f"H{index:02}" for index in range(10)}
+        retained_symbols = {f"H{index:02}" for index in range(4, 20)}
+        displaced_symbols = {f"H{index:02}" for index in range(4)}
         other_symbols = {f"M{index:02}" for index in range(20)}
         symbols = new_symbols | retained_symbols | displaced_symbols | other_symbols
         scores = {
@@ -169,10 +170,22 @@ class StrategyTests(unittest.TestCase):
             ),
             Decimal("0"),
         )
+        self.assertGreater(turnover, Decimal("0"))
         self.assertLessEqual(turnover, Decimal("20000000"))
-        self.assertEqual(decision.orders, ())
-        self.assertEqual(decision.projected_portfolio, starting)
-        self.assertIn("all trades were deferred", decision.rationale)
+        self.assertNotEqual(decision.orders, ())
+        self.assertNotEqual(decision.projected_portfolio, starting)
+        self.assertLessEqual(len(decision.projected_portfolio.positions), 30)
+        self.assertGreaterEqual(len(decision.projected_portfolio.positions), 20)
+        self.assertEqual(
+            validate_portfolio(
+                decision.projected_portfolio,
+                {symbol: quote.price for symbol, quote in quotes.items()},
+                symbols,
+            ),
+            [],
+        )
+        self.assertIn("selected 22 target holdings", decision.rationale)
+        self.assertIn("proportionally scaled", decision.rationale)
 
     def test_ranks_only_by_score_without_benchmark_overlap_penalty(self) -> None:
         symbols = {f"S{index:02}" for index in range(23)}

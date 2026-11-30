@@ -14,7 +14,7 @@ from ai_cup_agent.technicals import TechnicalIndicators
 
 API_ROOT = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_MODEL = "gemini-3.8-flash"
-REQUEST_TIMEOUT_SECONDS = 180
+REQUEST_TIMEOUT_SECONDS = 300
 SCORE_WEIGHTS = {
     "fundamentals": Decimal("0.25"),
     "growth": Decimal("0.35"),

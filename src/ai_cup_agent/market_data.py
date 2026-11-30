@@ -147,6 +147,14 @@ def _decimal(value: Any, *, field: str, symbol: str, venue: str) -> Decimal:
     return number
 
 
+def _market_change(value: Any, *, symbol: str, venue: str) -> Decimal:
+    if venue == "TPEx" and isinstance(value, str):
+        action_marker = value.strip()
+        if action_marker in {"除息", "除權", "除權息"}:
+            return Decimal("0")
+    return _decimal(value, field="change", symbol=symbol, venue=venue)
+
+
 def _parse_venue(
     rows: list[dict[str, Any]],
     *,
@@ -192,8 +200,8 @@ def _parse_venue(
         )
         if price <= 0:
             raise ValueError(f"{venue} quote {symbol} has a non-positive close.")
-        change = _decimal(
-            row.get(fields["change"]), field="change", symbol=symbol, venue=venue
+        change = _market_change(
+            row.get(fields["change"]), symbol=symbol, venue=venue
         )
         previous_close = price - change
         change_pct = (

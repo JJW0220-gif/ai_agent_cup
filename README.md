@@ -10,9 +10,11 @@ Existing holdings are retained through rank 30 while new names must enter the
 top 22. Rebalancing existing positions is skipped when the target deviation is
 less than 0.5% of NAV, and gross daily turnover is capped at 20% of NAV. Initial
 portfolio establishment is exempt from the turnover cap. For existing
-portfolios, if the cap would leave an invalid projected portfolio, the agent
-defers the rebalance rather than exceeding the cap; an already invalid starting
-portfolio causes decision generation to fail with its rule violations.
+portfolios, orders are uniformly scaled to fit the cap and rounded down to
+whole lots. If the scaled portfolio violates a rule, the scale is reduced until
+the largest compliant proportional plan is found; this can result in turnover
+below 20% of NAV. An already invalid starting portfolio causes decision
+generation to fail with its rule violations.
 
 The official 150-stock universe supplied in `data/` was normalized from the
 competition PDFs.
@@ -105,7 +107,7 @@ for every eligible quote; the code rejects missing, duplicate, unknown, or
 out-of-range scores before using them. It does not give Gemini authority to
 create or submit orders. The existing deterministic strategy and rule checks
 still determine the portfolio and reject non-compliant results. Gemini requests
-wait up to 180 seconds. On timeout, the request may already have completed on
+wait up to 300 seconds. On timeout, the request may already have completed on
 Google's side; check whether outputs were produced and avoid immediate retries
 that could use additional API credits.
 

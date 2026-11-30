@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal, ROUND_FLOOR
+from fractions import Fraction
 from typing import Mapping
 
 from ai_cup_agent.models import AgentDecision, Order, Portfolio, Position, Quote
@@ -29,13 +30,11 @@ def _plan_trades(
     prices: Mapping[str, Decimal],
     nav: Decimal,
     *,
-    turnover_limit: Decimal | None,
     deviation_threshold: Decimal,
 ) -> tuple[list[Order], dict[str, int]]:
     current_shares = dict(starting_positions)
     symbols = set(starting_positions) | set(target_shares)
     orders: list[Order] = []
-    remaining_turnover = turnover_limit
 
     for side in ("SELL", "BUY"):
         for symbol in sorted(symbols):
@@ -51,27 +50,12 @@ def _plan_trades(
                 continue
 
             requested_lots = abs(delta) // LOT_SIZE
-            if remaining_turnover is None:
-                order_lots = requested_lots
-            else:
-                affordable_lots = int(
-                    (remaining_turnover / prices[symbol] / LOT_SIZE).to_integral_value(
-                        rounding=ROUND_FLOOR
-                    )
-                )
-                order_lots = min(requested_lots, affordable_lots)
-            if order_lots <= 0:
-                continue
-
-            traded_shares = order_lots * LOT_SIZE
-            notional = Decimal(traded_shares) * prices[symbol]
-            orders.append(Order(symbol=symbol, side=side, lots=order_lots))
+            traded_shares = requested_lots * LOT_SIZE
+            orders.append(Order(symbol=symbol, side=side, lots=requested_lots))
             current_shares[symbol] = (
                 old_shares - traded_shares if side == "SELL"
                 else old_shares + traded_shares
             )
-            if remaining_turnover is not None:
-                remaining_turnover -= notional
 
     return orders, current_shares
 
@@ -157,57 +141,94 @@ def build_decision(
         limit: Decimal | None,
         threshold: Decimal,
     ) -> tuple[list[Order], Portfolio, list[str]]:
-        planned_orders, resulting_shares = _plan_trades(
+        full_orders, _ = _plan_trades(
             starting_positions,
             target_shares,
             prices,
             nav,
-            turnover_limit=limit,
             deviation_threshold=threshold,
         )
-        cash = portfolio.cash
-        for order in planned_orders:
-            notional = Decimal(order.lots * LOT_SIZE) * prices[order.symbol]
-            cash = cash_after_order(cash, order.side, notional)
-        projected_portfolio = Portfolio(
-            cash=cash,
-            positions=tuple(
-                Position(symbol=symbol, shares=shares)
-                for symbol, shares in sorted(resulting_shares.items())
-                if shares > 0
+        full_turnover = sum(
+            (
+                Decimal(order.lots * LOT_SIZE) * prices[order.symbol]
+                for order in full_orders
             ),
+            ZERO,
         )
-        errors = validate_portfolio(
-            projected_portfolio, prices, allowed_symbols
-        )
-        if cash < ZERO:
-            errors.append(f"Planned orders would make cash negative ({cash}).")
-        return planned_orders, projected_portfolio, errors
+        maximum_scale = Fraction(1)
+        if limit is not None and full_turnover > limit:
+            maximum_scale = Fraction(limit) / Fraction(full_turnover)
+            scale_candidates = {maximum_scale}
+            for order in full_orders:
+                max_lots = (
+                    order.lots * maximum_scale.numerator
+                ) // maximum_scale.denominator
+                scale_candidates.update(
+                    Fraction(lots, order.lots)
+                    for lots in range(max_lots + 1)
+                )
+        else:
+            scale_candidates = {maximum_scale}
+
+        last_result: tuple[list[Order], Portfolio, list[str]] | None = None
+        for scale in sorted(scale_candidates, reverse=True):
+            planned_orders = [
+                Order(
+                    symbol=order.symbol,
+                    side=order.side,
+                    lots=(order.lots * scale.numerator) // scale.denominator,
+                )
+                for order in full_orders
+                if (order.lots * scale.numerator) // scale.denominator > 0
+            ]
+            resulting_shares = dict(starting_positions)
+            cash = portfolio.cash
+            for order in planned_orders:
+                traded_shares = order.lots * LOT_SIZE
+                resulting_shares[order.symbol] = resulting_shares.get(
+                    order.symbol, 0
+                ) + (traded_shares if order.side == "BUY" else -traded_shares)
+                notional = Decimal(traded_shares) * prices[order.symbol]
+                cash = cash_after_order(cash, order.side, notional)
+            projected_portfolio = Portfolio(
+                cash=cash,
+                positions=tuple(
+                    Position(symbol=symbol, shares=shares)
+                    for symbol, shares in sorted(resulting_shares.items())
+                    if shares > 0
+                ),
+            )
+            errors = validate_portfolio(
+                projected_portfolio, prices, allowed_symbols
+            )
+            if cash < ZERO:
+                errors.append(f"Planned orders would make cash negative ({cash}).")
+            last_result = planned_orders, projected_portfolio, errors
+            if not errors:
+                return last_result
+
+        if last_result is None:
+            raise AssertionError("Trade scaling produced no candidate portfolio.")
+        return last_result
 
     orders, projected, errors = build_projected(
         turnover_limit,
         REBALANCE_THRESHOLD,
     )
     turnover_exception = not portfolio.positions
-    turnover_blocked = False
     if errors and turnover_limit is not None:
         orders, projected, errors = build_projected(turnover_limit, ZERO)
-    if errors and turnover_limit is not None:
-        starting_errors = validate_portfolio(portfolio, prices, allowed_symbols)
-        if starting_errors:
-            raise ValueError(
-                "The turnover cap prevents a compliant rebalance, and the "
-                "starting portfolio is already invalid:\n- "
-                + "\n- ".join(starting_errors)
-            )
-        orders = []
-        projected = portfolio
-        errors = []
-        turnover_blocked = True
     if errors:
         raise ValueError("Projected portfolio failed rule checks:\n- " + "\n- ".join(errors))
 
     nav_after_costs = portfolio_nav(projected, prices)
+    turnover_used = sum(
+        (
+            Decimal(order.lots * LOT_SIZE) * prices[order.symbol]
+            for order in orders
+        ),
+        ZERO,
+    )
     return AgentDecision(
         orders=tuple(orders),
         projected_portfolio=projected,
@@ -215,7 +236,9 @@ def build_decision(
         rationale=(
             f"Ranked eligible stocks by supplied model score, retained existing "
             f"holdings through rank {RETENTION_RANK}, and selected {target_holdings} "
-            f"holdings. Rebalanced toward {target_cash_weight:.0%} cash only when "
+            f"target holdings. The projected portfolio contains "
+            f"{len(projected.positions)} holdings. Rebalanced toward "
+            f"{target_cash_weight:.0%} cash only when "
             f"an existing holding deviated by at least "
             f"{REBALANCE_THRESHOLD:.1%} of NAV. "
             + (
@@ -225,17 +248,12 @@ def build_decision(
                 else "Target position sizes are equal weight. "
             )
             + (
-                "The 20% gross turnover cap prevented a compliant rebalance; "
-                "all trades were deferred to preserve portfolio compliance. "
-                if turnover_blocked
-                else ""
-            )
-            + (
                 "The daily turnover cap was waived for initial portfolio "
                 "establishment. "
                 if turnover_exception
-                else f"Gross daily turnover was capped at "
-                f"{DAILY_TURNOVER_LIMIT:.0%} of NAV. "
+                else f"Orders were proportionally scaled when needed to fit the "
+                f"{DAILY_TURNOVER_LIMIT:.0%} gross turnover cap; "
+                f"used {turnover_used / nav:.2%} of NAV. "
             )
             + "Validated the projected portfolio against configured position, "
             "cash, universe, and trading constraints."

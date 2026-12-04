@@ -1,209 +1,452 @@
-# AI CUP 2026 Agent starter
+# AI CUP Agent 技術說明文件
 
-This is a rule-checked starter agent. By default it ranks eligible stocks by
-their supplied model scores, drafts whole-lot orders, estimates fees/tax, and
-rejects a projected portfolio that violates configured rules. Gemini scoring
-and D-Plan drafting are optional features enabled explicitly on the command
-line. With Gemini scoring enabled and no `--market` file, it fetches official
-daily closing prices; it does not submit to the competition platform.
-Existing holdings are retained through rank 30 while new names must enter the
-top 22. Rebalancing existing positions is skipped when the target deviation is
-less than 0.5% of NAV, and gross daily turnover is capped at 20% of NAV. Initial
-portfolio establishment is exempt from the turnover cap. For existing
-portfolios, orders are uniformly scaled to fit the cap and rounded down to
-whole lots. If the scaled portfolio violates a rule, the scale is reduced until
-the largest compliant proportional plan is found; this can result in turnover
-below 20% of NAV. An already invalid starting portfolio causes decision
-generation to fail with its rule violations.
+## 競賽名次說明
 
-The official 150-stock universe supplied in `data/` was normalized from the
-competition PDFs.
+我們隊(TEAM_11825) 在初賽獲得第 12 名。
 
-## Requirements
+![競賽排行榜截圖：TEAM_11825 初賽第 12 名](競賽名次.png)
 
-- Python 3.10+
-- No third-party runtime dependencies
+## 一、Agent 投資策略核心
 
-## Input files
+本 Agent 採用多面向綜合評分與風險配置相結合的投資策略，針對競賽規定之可交易標的進行評分與排序，並依據投資標的排名、技術指標及風險配置機制，建立分散化投資組合。
 
-`portfolio.json`:
+系統整合基本面、成長性、市場動能、催化劑及風險與不確定性等評估面向，透過 AI 模型提供標的評分，再結合技術指標與投資組合配置規則，產生預期持股及交易委託。
 
-```json
-{
-  "cash": "100000000",
-  "positions": [
-    {"symbol": "2330", "shares": 100000}
-  ]
-}
+此外，系統設有交易金額、持股數量、現金比例及個股權重等限制，以降低投資組合過度集中及頻繁調整所帶來的風險。
+
+## 二、投資組合建構與調整邏輯
+
+### 2.1 標的篩選與排序
+
+系統依據各可交易標的之綜合分數進行排序，預設選取 22 檔股票作為目標投資組合。
+
+為降低不必要的交易成本，若既有持股仍位於綜合排名前 30 名，則優先保留；其餘目標持股再依排名補足。
+
+### 2.2 資金配置與風險控制
+
+系統將投資組合淨值的 10% 設定為目標現金，其餘資金配置於目標持股。
+
+股票配置方式如下：
+
+-   未取得有效技術指標時，採用等權重配置。
+-   取得技術指標時，使用 ATR(14) 作為股票波動程度的代理指標，依波動程度反向調整等權重配置。
+-   單一股票的目標權重相對於等權重配置，上下調整幅度限制為 25%。
+
+此配置方式旨在兼顧投資組合分散程度與個別標的波動風險。
+
+### 2.3 交易委託產生
+
+系統依據目標持股金額及參考價格，計算所需交易股數，並以每張 1,000
+股為單位產生交易委託。
+
+若既有持股與目標持股之差額低於投資組合淨值的 0.5%，原則上不進行調整，以避免因小幅部位差異產生不必要的交易。
+
+對於已有持倉的帳戶，買進與賣出交易金額合計不得超過起始淨值的 20%。若原始委託超過限制，系統會將所有委託依共同比例縮小，並向下取整至完整交易張數。
+
+縮單後若仍不符合投資組合規則，系統會持續嘗試較小的交易比例，以尋找符合限制的最大可行方案；必要時亦會以不設持股偏差門檻的方式重新計算。若仍無法產生符合規則的方案，則回報錯誤，不輸出不合規的交易結果。
+
+初次建立投資組合時，因帳戶原先沒有持股，因此不適用上述既有持倉交易金額上限。
+
+### 2.4 投資組合規則驗證
+
+系統透過 `rules.py` 執行交易及投資組合檢查，主要限制如下：
+
+  檢查項目 |            限制
+  |--------------------| ----------------------------------
+  交易單位      |       必須為完整 1,000 股
+  持股數量       |      20--30 檔
+  投資標的        |     必須位於官方可交易標的池
+  現金比例         |    不得為負，且不得超過淨值 25%
+  台積電（2330）權重 |  不得超過 25%
+  其他單一股票權重   |  不得超過 10%
+  既有持倉交易金額   |  買賣金額合計不得超過起始淨值 20%
+
+交易成本估算方面，系統使用 0.1425% 作為手續費率，賣出交易另估算 0.3%
+證券交易稅。
+
+上述規則為程式內部的預估及檢查機制，並非完整的平台合規認證。對於連續五個交易日被動超限、實際成交狀態、平台截止時間及其他平台端規範，仍須依競賽正式規定及實際交易紀錄確認。
+
+## 三、Agent 技術架構、執行流程及報告產製流程
+
+本系統以 Python 建置，採模組化架構，將資料取得、AI評分、技術分析、投資組合配置、規則驗證及報告產製分別實作，以提高程式的可維護性與執行流程的可追蹤性。
+
+### 3.1 系統執行流程
+
+1.  **輸入資料與執行設定**
+
+    由參賽人員提供主辦單位 DataPack，並透過命令列設定執行參數，包括是否啟用 Gemini、是否使用手動行情資料、研究證據檔案及輸出位置。
+
+2.  **資料載入與行情取得**
+
+    `cli.py` 負責載入帳戶資訊、官方可交易標的池及相關資料。
+
+    當使用自動行情模式時，`market_data.py` 會向臺灣證券交易所（TWSE）及證券櫃檯買賣中心（TPEx）取得每日行情與歷史 OHLCV 資料，並檢查日期、股票代號及資料有效性。
+
+    若使用 `--market` 提供手動行情，計算技術指標時亦須提供對應的 `--history` 歷史資料。
+
+3.  **AI 評分與技術分析**
+
+    啟用 `--use-gemini` 時，`gemini.py` 會將行情資料及可選的具來源研究證據傳送至 Google Gemini API，取得各投資標的的五項分數。
+
+    系統驗證模型輸出格式及分數範圍後，再結合技術指標計算綜合分數。
+
+    若未啟用 Gemini，則使用輸入資料所提供的評分。
+
+4.  **投資組合建構與交易決策**
+
+    `strategy.py` 根據綜合排名、既有持股、資金配置及風險限制，計算目標持股、交易委託及預估投資組合。
+
+    接著由 `rules.py` 執行相關規則檢查，通過後產生 `decision.json`。
+
+    此檔案記錄程式計算的決策結果，其中的目標持股、預估持股及現金均屬估算值，不代表實際成交結果。
+
+5.  **D-Plan 報告產製與驗證**
+
+    若指定 `--dplan-output`，系統會由 `dplan.py` 根據決策結果、DataPack 及來源資料產製 D-Plan。
+
+    後續透過 `dplan_validation.py` 執行 Schema、資料參照關係、交易委託及投資組合檢查。
+
+
+6.  **人工審核與提交**
+
+    完成決策及報告產製後，由參賽人員檢查資料來源、模型評分、交易委託、投資組合及最新競賽規範，再自行透過競賽平台提交。
+
+    系統不會自動上傳競賽報告、不會自動執行股票下單，也不保證平台收件或實際成交。
+
+### 3.2 其他輔助模組
+
+-   `strategy_document.py`：依據核准內容或 Gemini 草擬策略說明文件，並產生 DOCX 格式文件。
+-   `fetch_benchmarks.py`：取得主動型 ETF 基準資料，作為投資策略分析的輔助工具，並非每日交易決策的必要模組。
+
+## 四、使用之模型、工具、套件、版本及外部資料來源
+
+### 4.1 模型與開發工具
+
+  ----------------------------------------------------------------------------------------
+  項目              |      使用工具或技術    |      用途
+  -----------------------| -----------------------| ---------------------------------
+  AI 模型                 |Google Gemini|           投資標的評分及可選的報告敘述生成
+  程式語言              |  Python 3.10+    |        資料處理、投資決策、規則驗證及報告產製
+  API                |     Google Generative  |     存取 Gemini 模型 Language API
+  開發架構    |            Python 模組化程式架構  | 管理資料、策略、規則及報告產製流程
+  ----------------------------------------------------------------------------------------
+
+程式預設使用的 Gemini 模型名稱為 `gemini-3.8-flash`，亦可透過 `--gemini-model` 指定其他模型。
+
+### 4.2 執行環境與套件
+
+-   Python 版本需求：Python 3.10 以上。
+-   建置工具：`setuptools>=68`。
+-   專案執行時未於相依設定中宣告額外第三方 Python 套件，主要使用 Python
+    標準函式庫。
+-   實際執行環境及套件版本依執行環境紀錄為準。
+
+### 4.3 外部資料來源
+
+  ------------------------------------------------------------------------------
+  資料來源          |         網址   |                    使用目的
+  -------------------------- |--------------------------| ------------------------
+  臺灣證券交易所（TWSE）   |  https://www.twse.com.tw/ |  股票行情及歷史資料
+  證券櫃檯買賣中心（TPEx）  | https://www.tpex.org.tw/  | 上櫃股票行情及歷史資料
+  ETF 基金資訊觀測站    |     https://www.etfinfo.tw/  |  主動型 ETF 基準資料輔助取得
+Google AI for Developers  | https://ai.google.dev/     |Gemini API  文件及模型服務
+  ------------------------------------------------------------------------------
+
+市場行情以官方交易所資料為主要來源；AI 評分則透過 Google 提供的外部模型服務取得。
+
+## 五、模型及決策機制說明
+
+### 5.1 Gemini 模型
+
+本 Agent 使用 Google Gemini 作為外部 AI 評分模型，透過 Google Generative Language API 傳送輸入資料並取得模型回覆。
+
+主要設定如下：
+
+  項目    |       設定
+  --------------| --------------------
+  預設模型  |     `gemini-3.8-flash`
+  模型覆寫參數  | `--gemini-model`
+  回覆格式      | JSON
+  Temperature   | 0.1
+  API Timeout   | 300 秒
+
+模型輸入主要包含投資標的行情資料，以及可選擇提供的研究證據；輸出為各標的五個面向的 0--100 分評分。
+
+Gemini僅負責提供評分及可選的報告敘述，不直接產生或提交最終交易委託。最終投資組合與交易決策由程式內的確定性策略及規則共同決定。
+
+Gemini 為 Google 託管的外部模型，模型權重並未包含於本專案中。模型服務及版本可能隨供應商更新。
+
+### 5.2 綜合評分機制
+
+系統採用五個面向建立投資標的綜合分數：
+
+  評分面向    |           權重
+  ---------------- |----------
+  基本面             |     25%
+  成長性              |    35%
+  市場動能            |    15%
+  催化劑              |    15%
+  風險與不確定性       |   10%
+  **合計**         |  **100%**
+
+其中，市場動能的 15% 權重由 Gemini 評分與技術指標分數各占一半。
+
+模型提示詞要求在缺乏足夠證據時，對相關評估面向給予中性 50分，避免在缺乏可靠資料時產生過度推論。
+
+此外，系統明確區分日常行情資料與公司基本面、新聞事件等資訊，避免僅憑價格變動便推斷企業基本面或催化劑。
+
+模型輸出經程式驗證後，才會進入後續綜合評分與投資組合配置流程。
+
+### 5.3 技術指標模型
+
+技術指標由 `technicals.py` 負責計算，包含：
+
+-   MACD(12, 26, 9)。
+-   60 個交易日背離分析。
+-   RSI(14)。
+-   20 日移動平均線趨勢。
+-   50 日移動平均線趨勢。
+
+技術分數由 MACD、RSI 及均線趨勢三個部分組成，權重分別為 40%、30% 及
+30%。
+
+技術指標至少需要 26 個交易日的歷史資料。
+
+另外，ATR(14) 用於投資組合的目標權重調整，作為標的波動程度的代理指標，而非獨立的買進或賣出訊號。
+
+上述技術指標屬於規則式計算與評分機制，並非透過本專案資料訓練出的機器學習模型。
+
+### 5.4 自建模型與訓練機制說明
+
+依據本專案程式碼及相依設定，本專案未包含自行訓練或微調 AI 模型的程式、模型權重檔及訓練資料管線。
+
+系統主要使用外部託管的 Gemini 模型進行評分，並由自行撰寫的 Python 程式負責技術指標計算、綜合評分、投資組合配置及規則驗證。
+
+因此，本專案的主要自主開發內容為 Agent 決策流程、投資策略、規則式技術分析及系統整合，而非自行訓練基礎語言模型。
+
+## 六、Prompt、Skill、Rules、Workflow 及其他主要設定之用途
+
+### 6.1 Prompt
+
+系統的主要 Prompt 直接撰寫於 Python 程式中。
+
+主要位置如下：
+
+  檔案       |              Prompt 用途
+  ------------------------ |----------------------
+  `gemini.py`        |      投資標的五大面向評分
+  `dplan.py`           |    D-Plan 報告敘述生成
+  `strategy_document.py` |  投資策略說明文件草擬
+
+其中，Gemini 選股評分 Prompt 用於規範模型輸入資料、評分面向、分數範圍及
+JSON 回覆格式。
+
+### 6.2 Rules
+
+主要規則分別實作於：
+
+-   `rules.py`：交易單位、持股數量、現金及個股權重等限制。
+-   `strategy.py`：投資組合建構、持股調整及交易金額控制。
+-   `dplan_validation.py`：D-Plan 結構、資料參照及交易內容驗證。
+
+D-Plan 輸出格式依據 `data/D-Plan.schema_v4.3.json` 進行檢查。
+
+### 6.3 Workflow
+
+整體 Workflow 由 `cli.py` 負責控制，透過命令列參數決定資料載入、行情取得、Gemini 評分、投資組合建構及報告產製等執行步驟。
+
+目前專案採用自行開發的 Python 模組化流程，未使用獨立的外部 Agent Framework 設定檔。
+
+### 6.4 Skill 與其他設定
+
+依據本專案程式碼，未包含獨立的 Agent Skill 檔案或外部 Agent Framework 設定。
+
+系統主要依賴內嵌 Prompt、Python 程式規則及命令列參數完成工作流程控制。
+
+## 七、Agent 自主決策機制，以及必要之人工操作或可能之人工介入點
+
+### 7.1 Agent 自主決策機制
+
+本 Agent 可依據輸入資料，自動執行下列工作：
+
+1.  載入可交易標的及帳戶資訊。
+2.  取得並檢查股票行情及歷史資料。
+3.  使用 Gemini 進行投資標的多面向評分。
+4.  計算技術指標及綜合分數。
+5.  依據排名與風險配置建立目標投資組合。
+6.  計算目標持股與交易委託。
+7.  執行投資組合規則驗證。
+8.  產生決策結果及 D-Plan 報告。
+
+在啟用 Gemini 的情況下，模型負責提供投資標的評分及可選的報告敘述；程式則負責將評分轉換為投資組合與交易決策。
+
+最終委託仍由程式內的確定性策略及規則決定，並非由 Gemini 直接下單。
+
+### 7.2 人工操作與介入點
+
+系統仍保留必要的人工操作與審核程序：
+
+-   **資料準備：** 由人員取得並提供主辦單位 DataPack。
+-   **執行設定：** 由人員設定命令列參數、行情來源及 Gemini API 憑證。
+-   **研究證據：** 必要時由人員提供具有來源的研究資料。
+-   **結果審核：** 檢查行情有效性、AI 評分合理性、目標持股、交易委託及風險限制。
+-   **錯誤處理：** 遇到資料不足、API 逾時、資料格式錯誤或規則驗證失敗時，由人員進行排查。
+-   **最終提交：** 由人員自行將確認後的結果提交至競賽平台，並確認平台收件狀態。
+
+
+
+## 八、系統執行環境、相依套件及操作方式
+
+### 8.1 執行環境需求
+
+  項目     |  需求
+  ----------| --------------------------------------
+  Python   |  3.10 以上
+  建置工具  | setuptools 68 以上
+  網路     |  自動取得行情及使用 Gemini API 時需要
+  API 憑證 |  啟用 Gemini 時需要 Google API 金鑰
+  作業系統  | 以下提供 Linux／WSL 操作範例
+
+專案執行時主要使用 Python 標準函式庫，建置需求則由 `pyproject.toml`
+設定。
+
+### 8.2 執行方式
+
+首先，確認已取得主辦單位提供的 DataPack，並在專案目錄下建立輸出資料夾：
+
+``` bash
+mkdir -p outputs
+export PYTHONPATH=src
 ```
 
-When using a manually prepared `market.csv`, it must contain one row per symbol
-with `symbol,price`; an optional `score` column is used by the deterministic
-ranker. Prices must be positive and should represent the price estimate used
-for order sizing. For D-Plan output, use the official previous-trading-day
-close.
+設定 Gemini API 金鑰：
 
-With `--use-gemini`, `--market` can be omitted: the agent downloads the latest
-official TPEx daily quote feed and requests TWSE's official daily quote table
-for that same trading date. Gemini scores five dimensions: fundamentals (25%),
-growth (35%), market momentum (15%), catalysts (15%), and risk/uncertainty
-(10%). The weighted total is calculated by the agent and the component scores
-are included in `decision.json`. The 15% market-momentum allocation is split
-equally between Gemini's market assessment and an independently calculated
-technical score. Technical scoring combines MACD(12,26,9), confirmed
-60-session MACD divergences (40% of technical score), RSI(14) (30%), and
-20/50-session moving-average trend (30%).
-At least 26 sessions are required to score a symbol. For newer listings, an
-unavailable 50-session moving average or 60-session divergence contributes no
-trend or divergence adjustment; the unavailable value is recorded as `null`.
-ATR(14) inversely adjusts equal-weight position sizes, bounded to +/-25% of
-equal weight; it does not trigger trades. The decision output records these
-indicator values and signals.
-
-The automatic path downloads up to 60 sessions of daily OHLCV history from
-TWSE and TPEx. With a manual `--market` CSV, also provide `--history` containing
-`date,symbol,high,low,close,volume` rows for at least 26 sessions per symbol.
-Unsupported fundamental, growth, and catalyst dimensions must receive a neutral
-50 rather than an invented assessment; risk/uncertainty also considers source
-reliability. Official daily quotes alone cannot substantiate fundamentals,
-growth, or news catalysts. Supply cited company or news facts with `--evidence`
-for those dimensions. The agent rejects missing symbols, stale snapshots, and
-dates that do not match the DataPack's `as_of_date`.
-
-The official eligible stock symbols and names are in
-[`data/official_universe.json`](data/official_universe.json). This is the
-default universe input; `--universe` can override it with another JSON array
-containing symbols or `{ "symbol": "...", "name": "..." }` records.
-
-## Run
-
-From the project root:
-
-```bash
-python -m pip install -e .
-ai-cup-agent \
-  --portfolio portfolio.json \
-  --market market.csv \
-  --output decision.json
-
-python -m unittest discover -s tests -v
+``` bash
+export GEMINI_API_KEY="YOUR_API_KEY"
 ```
 
-### Optional Gemini integration
+亦可使用 `GOOGLE_API_KEY`，其中 `GEMINI_API_KEY` 優先。API
+金鑰應透過安全方式管理，不應直接寫入程式碼或提交至公開 Repository。
 
-Redeem the competition Token Credits through the organizer's instructions,
-then create a Gemini API key in Google AI Studio. Credits and API keys are
-separate: the API key is a credential, so do not commit it or paste it into
-source files. Set it in the local environment (`GEMINI_API_KEY` is preferred;
-`GOOGLE_API_KEY` is also accepted). In WSL:
+執行 Agent：
 
-```bash
-export GEMINI_API_KEY="your-local-api-key"
-```
-
-The API key is sent only in Google's `x-goog-api-key` request header. The agent
-does not store it. `--use-gemini` asks Gemini to return a numeric screening score
-for every eligible quote; the code rejects missing, duplicate, unknown, or
-out-of-range scores before using them. It does not give Gemini authority to
-create or submit orders. The existing deterministic strategy and rule checks
-still determine the portfolio and reject non-compliant results. Gemini requests
-wait up to 300 seconds. On timeout, the request may already have completed on
-Google's side; check whether outputs were produced and avoid immediate retries
-that could use additional API credits.
-
-To create a D-Plan v4.3 draft from an initial cash-only DataPack, let the agent
-fetch official prices and use Gemini for scoring and D-Plan reasoning:
-
-```bash
-ai-cup-agent \
-  --datapack data/my-datapack.json \
+``` bash
+python3 -m ai_cup_agent.cli \
+  --datapack /path/to/DataPack.json \
   --use-gemini \
-  --prelaunch-test \
-  --gemini-dplan-reasoning \
-  --dplan-output outputs/D-Plan_TEAM_123_2026-10-26.json \
+  --dplan-output outputs/D-Plan_TEAM_123_2026-01-01.json \
   --output outputs/decision.json
 ```
 
-`--prelaunch-test` is for rehearsals before the competition when the DataPack
-points to a future trade date. It allows a recent snapshot to be more than four
-calendar days before that future date; it does not permit stale/future quotes or
-override a DataPack `as_of_date` mismatch. The resulting plan is a test draft,
-not suitable for submission.
+上述團隊代號、日期及檔案路徑僅為操作範例，實際執行時須依據 DataPack
+及競賽規定調整。
 
-When `--market` is omitted and `--use-gemini` is enabled, official quote
-snapshots also supply source/observation records for the D-Plan. The `--evidence`
-file remains optional in this mode; add it when you have separately verified
-news, macro, or company evidence. The agent does not invent those sources.
+若需使用 Gemini 產生 D-Plan 報告敘述，須額外加入：
 
-If you have separately verified news, macro, or company evidence, pass it with
-`--evidence research-evidence.json`; official daily quotes alone are limited
-market context and do not establish company fundamentals. Without
-`--gemini-dplan-reasoning`, the draft uses deterministic review-required
-reasoning. The evidence file has this shape (all source URLs, timestamps, facts,
-and values must be checked against the underlying evidence):
-
-```json
-{
-  "sources": [
-    {
-      "source_id": "S1",
-      "authority": "twse",
-      "name": "TWSE official daily closing prices",
-      "url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261021&type=ALLBUT0999&response=json",
-      "content_as_of": "2026-10-25T18:30:00+08:00"
-    }
-  ],
-  "observations": [
-    {
-      "obs_id": "O1",
-      "source_ref": ["S1"],
-      "topic": "tw_market",
-      "statement": "用來源可核對的一句話描述事實。",
-      "values": {"TAIEX_chg_pct": -0.5}
-    }
-  ]
-}
+``` bash
+--gemini-dplan-reasoning
 ```
 
-When `--dplan-output` is used, the program derives decisions and orders from its
-deterministic portfolio plan and DataPack, then validates the result against the
-included D-Plan v4.3 JSON Schema and additional reference-chain, holding
-coverage, order-derivation, weight, cash, net-exposure, and filename checks.
-Projected cash posture includes estimated commissions and sell-side tax, using
-the same transaction-cost assumptions as the portfolio planner.
-The DataPack must contain settled account/holding data. The D-Plan remains a
-draft, not an automatic submission or a guarantee of acceptance. Review the
-evidence, generated reasoning, market assumptions, and official platform rules
-before submitting. The project fetches official daily market prices only; it
-does not fetch news or research evidence.
+僅使用 `--use-gemini` 並不代表已啟用 D-Plan 敘述生成。
 
-### ETF investment strategy document
+完整命令列參數可透過以下指令查詢：
 
-The official DOCX template can be filled from approved JSON or drafted by
-Gemini using a D-Plan's decisions as limited context. The Gemini path requires
-a team-provided strategy direction and a local `GEMINI_API_KEY`:
-
-```bash
-ai-cup-strategy-document \
-  --dplan outputs/D-Plan_TEAM_11825_2026-10-22.json \
-  --guidance "以規則化方式主動選股，重視分散與風險控管" \
-  --content-output outputs/ETF投資策略草稿_TEAM_11825.json \
-  --output outputs/ETF投資策略說明_TEAM_11825.docx
+``` bash
+python3 -m ai_cup_agent.cli --help
 ```
 
-Review the generated JSON before submitting the DOCX. The D-Plan provides only
-one run's decisions and is not evidence of company fundamentals, a backtest,
-or a long-term mandate. The generator preserves the supplied official DOCX
-template and enforces the name (20 characters), theme (50 characters), and
-investment-philosophy (100–300 characters) limits. To provide already approved
-content instead, use `--input data/ETF策略說明輸入範例.json`.
+### 8.3 測試方式
 
-The decision JSON includes the orders, projected portfolio, projected NAV, and
-the generated rationale. A non-zero exit code indicates invalid input or
-failed rule checks; do not submit such a decision.
+專案提供單元測試，可透過以下指令執行：
 
-The first version checks whole lots, 20–30 holdings, the eligible universe,
-cash and per-stock NAV limits, and fee/tax-adjusted cash. It does not yet
-account for corporate actions, the competition platform's exact price/rounding
-conventions, the five-day price-drift remediation window, or submission
-scheduling.
+``` bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+測試涵蓋策略、交易規則、技術指標及 D-Plan 等相關模組。
+
+測試結果可用於確認程式功能及規則運作，但不能直接證明特定日期的正式執行結果、平台提交狀態或實際成交紀錄。
+
+## 九、初賽期間模型、Prompt、參數、演算法或程式碼之主要調整情形
+
+本專案於初賽期間持續進行策略及程式功能調整，主要變更整理如下。
+
+
+### 9.1 主要功能與演算法調整 
+
+**（1）技術指標與風險配置** (2026-11-04)
+
+新增及調整技術指標計算、ATR 波動度配置及相關歷史行情資料處理，使投資組合建構不再僅依賴單一綜合分數，而能進一步考量標的波動程度。
+
+**（2）交易金額限制機制** (2026-11-04)
+
+既有持倉的交易金額控制曾採用超限時延後調整的處理方式，後續亦曾測試依交易順序分批調整的方案。
+
+目前工作目錄採用共同縮放比例調整全部委託，並向下取整至完整交易張數；若縮單後仍不符合規則，則持續尋找較小的合規交易方案。
+
+**（3）Gemini API 逾時設定** (2026-11-15)
+
+將 Gemini API 等待逾時時間由 180 秒調整為 300 秒，以提高模型回應時間較長時的執行容忍度。
+
+目前未新增自動重試機制，以避免 API 請求重複執行及額外消耗使用額度。
+
+**（4）TPEx 行情資料處理**  (2026-11-04)
+
+改善 TPEx 行情讀取的 timeout 重試處理。
+
+另外，針對漲跌欄位中的「除息」、「除權」及「除權息」等標記，調整為中性變動 0 的處理方式；其他無法解析的資料格式仍會回報錯誤。
+
+此處理屬於資料格式相容措施，並不代表已完整還原所有公司行動對歷史價格的影響。
+
+
+
+
+## 十、使用 OSS、第三方套件、Agent Framework 或公開 Repository 之名稱、來源及用途
+
+### 10.1 Python 標準函式庫
+
+本專案主要使用 Python 標準函式庫進行資料處理、網路請求、命令列參數管理、單元測試及文件產製。
+
+來源：https://www.python.org/
+
+### 10.2 setuptools
+
+使用 `setuptools>=68` 作為 Python 專案建置工具，負責套件及專案安裝設定。
+
+來源：https://setuptools.pypa.io/
+
+
+### 10.3 Google Gemini API
+
+使用 Google 提供的 Generative Language API 存取外部 Gemini
+模型，應用於投資標的評分及可選的報告敘述生成。
+
+來源：https://ai.google.dev/
+
+此模型服務屬於外部託管服務，並非本地部署或自行訓練的模型權重。
+
+### 10.4 Agent Framework 與公開 Repository
+
+依據本專案的程式相依設定及程式架構，未使用獨立的第三方 Agent
+Framework，也未將其他公開 Repository 作為主要執行相依套件。
+
+本 Agent 的主要功能由團隊自行開發的 Python 模組實作，包括投資策略、技術指標、交易規則、決策流程及報告產製。
+
+競賽主辦單位提供的 DataPack、官方標的清單及文件範本，則依競賽用途作為系統輸入及格式依據。
+
+------------------------------------------------------------------------
+
+## 附錄一、專案檔案結構與用途
+
+  -----------------------------------------------------------------------------------------------------------------
+  路徑 |                                                            用途
+  ---------------------------------------------------------------- |------------------------------------------------
+  `src/ai_cup_agent/`  |                                            Agent 主要 Python 程式，包含行情處理、AI 評分、技術分析、投資策略、交易規則及報告產製。
+  `tests/` |                                                        策略、規則、技術指標及 D-Plan 相關測試。
+  `pyproject.toml`  |                                               Python 版本、建置工具及專案命令入口設定。
+  `data/official_universe.json`     |                               官方可交易標的池整理資料。
+  `data/D-Plan.schema_v4.3.json`     |                              D-Plan v4.3 結構驗證規格。
+  `data/active_etfs.json`             |                             主動型 ETF 基準資料。
+  `data/D-Plan_TEAM_042_2026-10-28.json`    |                       D-Plan 
+  `.env.example`     |                                              環境變數名稱設定範例，不包含實際 API
+-----------------------------------------------------------------------------------------------------------------                                                              
